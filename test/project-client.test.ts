@@ -93,6 +93,43 @@ describe("createClient({ url, projectId, key }) builds every service path", () =
   });
 });
 
+describe("a public database id (db-...) is just the project segment", () => {
+  const DB_ID = "db-a1b2c3d4e5";
+
+  it("builds every service path from it", () => {
+    const db = client({ projectId: DB_ID });
+    expect(db.projectId).toBe(DB_ID);
+    expect(db.graphqlEndpoint()).toBe(`${URL_BASE}/${DB_ID}/graphql`);
+    expect(db.restEndpoint("/products")).toBe(`${URL_BASE}/${DB_ID}/api/v1/products`);
+    expect(db.authEndpoint("/token")).toBe(`${URL_BASE}/auth/${DB_ID}/${DB_ID}/token`);
+    expect(db.functionsEndpoint("shop.ping")).toBe(`${URL_BASE}/functions/v1/${DB_ID}/shop.ping`);
+    expect(db.realtimeEndpoint()).toBe(`wss://api.example.test/${DB_ID}/graphql`);
+  });
+
+  it("sends each call to its path, storage included", async () => {
+    const { fetch, calls } = recordingFetch();
+    const db = client({ projectId: DB_ID, fetch, orgSlug: "acme" });
+
+    await db.auth.signInWithPassword({ email: "a@example.test", password: "pw-123456" });
+    await db.graphql.query("{ __typename }");
+    await db.rest.get("/products");
+    await db.storage.uploadViaFunctions(new Blob(["hi"], { type: "text/plain" }));
+
+    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      `POST ${URL_BASE}/auth/acme/${DB_ID}/token`,
+      `POST ${URL_BASE}/${DB_ID}/graphql`,
+      `GET ${URL_BASE}/${DB_ID}/api/v1/products`,
+      `POST ${URL_BASE}/functions/v1/${DB_ID}/system.generateUploadUrl`,
+      "PUT https://files.example.test/staging/u1",
+      `POST ${URL_BASE}/functions/v1/${DB_ID}/system.completeUpload`,
+    ]);
+  });
+
+  it("still refuses a url that already ends with it", () => {
+    expect(() => client({ projectId: DB_ID, url: `${URL_BASE}/${DB_ID}` })).toThrow(ConfigError);
+  });
+});
+
 describe("older options", () => {
   it("still accepts publishableKey for the key", () => {
     const db = createClient({ url: URL_BASE, projectId: "proj-abc123", publishableKey: KEY });

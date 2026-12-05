@@ -94,6 +94,10 @@ edge routes them:
 | Functions (`db.functions`, `db.storage.uploadViaFunctions`) | `{url}/functions/v1/{projectId}/{id}` |
 | Files (`db.storage`) | `{url}/storage/v1/{projectId}/buckets/{bucket}/...` |
 
+`projectId` also takes a database's public id (`db-...`) once the platform's
+canonical-id switch is on: it is only a path segment, so nothing else changes
+and `proj-...` ids keep working.
+
 `orgSlug` is optional: auth finds the project by its id, so the org segment
 defaults to the project id. `db.graphqlEndpoint()`, `db.restEndpoint(path)`,
 `db.authEndpoint(path)`, `db.functionsEndpoint(name)` and
