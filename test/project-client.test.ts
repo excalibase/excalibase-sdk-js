@@ -125,6 +125,19 @@ describe("a public database id (db-...) is just the project segment", () => {
     ]);
   });
 
+  it("builds the file storage paths from it", async () => {
+    const { fetch, calls } = recordingFetch();
+    const db = client({ projectId: DB_ID, fetch });
+
+    await db.storage.remove("avatars", "7/me.png");
+    await db.storage.getDownloadUrl("avatars", "7/me.png").catch(() => undefined);
+
+    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      `DELETE ${URL_BASE}/storage/v1/${DB_ID}/buckets/avatars/objects/7/me.png`,
+      `GET ${URL_BASE}/storage/v1/${DB_ID}/buckets/avatars/download-url/7/me.png`,
+    ]);
+  });
+
   it("still refuses a url that already ends with it", () => {
     expect(() => client({ projectId: DB_ID, url: `${URL_BASE}/${DB_ID}` })).toThrow(ConfigError);
   });

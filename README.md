@@ -94,9 +94,19 @@ edge routes them:
 | Functions (`db.functions`, `db.storage.uploadViaFunctions`) | `{url}/functions/v1/{projectId}/{id}` |
 | Files (`db.storage`) | `{url}/storage/v1/{projectId}/buckets/{bucket}/...` |
 
-`projectId` also takes a database's public id (`db-...`) once the platform's
-canonical-id switch is on: it is only a path segment, so nothing else changes
-and `proj-...` ids keep working.
+`projectId` also takes a database's public id (`db-...`); `proj-...` ids keep
+working. With a `db-` id:
+
+- GraphQL, realtime, REST and end-user auth work once the engine and auth
+  switches are on (`APP_CANONICAL_DB_IDS` on the engine, `CANONICAL_DB_IDS` on
+  auth). The platform resolves `db-` ids always.
+- Functions and file storage (`db.functions`, `db.storage`) work once
+  [platform PR 833](https://github.com/excalibase/excalibase/pull/833) is
+  deployed.
+
+Switching an existing app from its `proj-` id to its `db-` id signs current
+users out once, because the stored session (and the PKCE and OTP verifiers) is
+keyed by the id you pass; set `storageKey` to the old value to keep it.
 
 `orgSlug` is optional: auth finds the project by its id, so the org segment
 defaults to the project id. `db.graphqlEndpoint()`, `db.restEndpoint(path)`,
