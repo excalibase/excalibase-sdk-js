@@ -106,7 +106,7 @@ working. With a `db-` id:
 
 Switching an existing app from its `proj-` id to its `db-` id signs current
 users out once, because the stored session (and the PKCE and OTP verifiers) is
-keyed by the id you pass; set `storageKey` to the old value to keep it.
+keyed by the id you pass; pass `storageKey: "excalibase.auth.session:proj-..."` (the default is `excalibase.auth.session:<projectId>`) to keep it.
 
 `orgSlug` is optional: auth finds the project by its id, so the org segment
 defaults to the project id. `db.graphqlEndpoint()`, `db.restEndpoint(path)`,
