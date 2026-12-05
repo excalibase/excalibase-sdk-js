@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.2
+
+### Patch Changes
+
+- b3ae3a2: A database's public `db-...` id works as `projectId`; tests and the README now say so.
+
 ## 0.13.1
 
 ### Patch Changes
