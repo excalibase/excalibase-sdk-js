@@ -5,11 +5,14 @@
  * `{url}/storage/v1/{projectId}/buckets/{bucket}/...` as the signed-in user;
  * the bucket's access rule (set in Studio) decides what that user may do. The
  * bytes travel straight between the browser and the object store on signed
- * URLs. An upload is three steps, run by `uploadFile`:
+ * URLs. A blob of 64 MiB or less is uploaded in three steps, run by `uploadFile`:
  *
  *   1. mint a URL for the declared type and size (both are signed);
  *   2. PUT the blob with exactly that type and size;
  *   3. confirm, which records the file. Unconfirmed bytes are collected.
+ *
+ * A bigger blob goes through the resumable route instead (see ./tus), in parts,
+ * with no confirm call.
  *
  * `uploadViaFunctions` is the same staged upload through the project's own
  * mutations (`ctx.storage.generateUploadUrl` / `completeUpload`), for apps
@@ -18,6 +21,7 @@
 
 import { ExcalibaseError } from "../errors";
 import { FunctionsError } from "../functions/error";
+import { TUS_THRESHOLD_BYTES, tusUpload } from "./tus";
 
 export class StorageError extends ExcalibaseError {
   constructor(message: string, status: number | null = null, cause?: unknown) {
@@ -122,12 +126,23 @@ export class FileStorageClient {
   /**
    * Upload a Blob to `bucket` at `path` and return it once the platform has
    * recorded it. Throws `StorageError` when the API refuses (403: the
-   * bucket's rule does not let this user write there).
+   * bucket's rule does not let this user write there). A blob over 64 MiB
+   * goes up in 8 MiB parts through the resumable route and is recorded when
+   * the last part lands; a dropped part is picked up again where the server
+   * left off.
    */
   async uploadFile(blob: Blob, opts: UploadFileOptions): Promise<StoredFile> {
     requireBlob(blob, "uploadFile");
     const { bucket, path } = requireLocation(opts?.bucket, opts?.path, "uploadFile");
     const mimeType = blob.type || OCTET_STREAM;
+    if (blob.size > TUS_THRESHOLD_BYTES) {
+      await tusUpload(
+        { url: this.url, projectId: this.projectId, fetchImpl: this.fetchImpl, headersFactory: this.headersFactory },
+        blob,
+        { bucket, key: path, mimeType },
+      );
+      return { bucket, path, size: blob.size, mimeType };
+    }
     const minted = await this.api<MintedUpload>("POST", bucket, "/upload-url", {
       key: path,
       mimeType,
