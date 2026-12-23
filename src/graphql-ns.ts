@@ -1,6 +1,6 @@
 import type { DbClient } from "./client";
 import { subscribe, type SubscriptionHandlers } from "./realtime";
-import type { Subscription } from "./types";
+import type { Subscription, Session } from "./types";
 
 /**
  * `db.graphql` — clean namespace for executing raw GraphQL documents.
@@ -74,11 +74,20 @@ export class GraphqlNamespace {
         query: document,
         variables,
         connectionPayload: () => connectionPayload(this.db.buildHeaders()),
+        identity: () => identityOf(this.db.auth.currentSession()),
+        accessToken: () => this.db.auth.currentSession()?.accessToken ?? null,
+        renew: () => this.db.auth.renewExpiredSession(),
         WebSocket,
       },
       handlers,
     );
   }
+}
+
+/** A session of an api key has no user; all of them are the same caller. */
+function identityOf(session: Session | null): string {
+  if (session === null) return "signed-out";
+  return session.user === null ? "no-user" : `user:${session.user.id}`;
 }
 
 function connectionPayload(headers: Record<string, string>): Record<string, unknown> {

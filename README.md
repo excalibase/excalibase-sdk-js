@@ -152,8 +152,29 @@ const sub = db.graphql.subscribe<{ publicOrdersChanges: { operation: string; dat
 sub.unsubscribe();
 ```
 
-Browsers and Node 22+ have a global `WebSocket`. On older Node pass one:
-`createClient({ ..., WebSocket })` with `import WebSocket from "ws"`.
+A subscription that was accepted connects again by itself when the socket drops
+for a passing reason, such as the server restarting (close 1012), a full server
+(1013) or a network fault. It keeps trying while you stay subscribed, after a
+random wait that grows to at most 30 seconds, and at once when a browser reports
+it is back online. **Changes made while disconnected are not sent again**: use
+`reconnect` to read the data once.
+
+```ts
+db.graphql.subscribe(query, {
+  next: apply,
+  disconnect: () => showOffline(),
+  reconnect: () => reload(),
+  error: (err) => stopped(err),
+});
+```
+
+`error` means the subscription has ended: the server refused it for good, the
+first connection failed, or the signed-in user signed out or changed while it
+was disconnected. An expired session is refreshed before connecting again.
+
+With the engine's default limits, each engine copy with two CPUs serves at most
+128 live connections per project and 25 per client address; one over is closed
+with 1013. Each subscription uses one connection.
 
 ## File storage
 
