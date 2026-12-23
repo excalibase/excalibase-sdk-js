@@ -1,5 +1,8 @@
 import type { Session } from "./types";
 
+const FIRST_RETRY_MS = 5_000;
+const LONGEST_RETRY_MS = 5 * 60_000;
+
 export type RefreshFn = () => Promise<Session | null>;
 
 export interface TokenManagerOptions {
@@ -30,6 +33,7 @@ export class TokenManager {
   private handle: unknown = null;
   private stopped = false;
   private started = false;
+  private failures = 0;
 
   constructor(opts: TokenManagerOptions) {
     this.session = opts.session;
@@ -92,14 +96,26 @@ export class TokenManager {
     try {
       const next = await this.refresh();
       if (this.stopped) return;
+      this.failures = 0;
       this.session = next;
       this.onRefreshed?.(next);
       this.schedule();
     } catch (error) {
       this.onError?.(error);
-      // Do not reschedule on error — the AuthClient decides whether to retry
-      // via signInWithApiKey or surface the failure to the caller.
+      this.scheduleRetry();
     }
+  }
+
+  /** A refresh that failed (network down, server restarting) is tried again, less often each time. */
+  private scheduleRetry(): void {
+    // A session set while the failed refresh was running already has its own timer.
+    if (this.stopped || !this.started || this.session == null || this.handle !== null) return;
+    const wait = Math.min(LONGEST_RETRY_MS, FIRST_RETRY_MS * 2 ** this.failures);
+    this.failures += 1;
+    this.handle = this.setTimeoutFn(() => {
+      this.handle = null;
+      void this.runRefresh();
+    }, wait);
   }
 }
 

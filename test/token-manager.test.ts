@@ -129,11 +129,12 @@ describe("TokenManager", () => {
     expect(clock.hasTimers()).toBe(true);
   });
 
-  it("invokes onError and does NOT reschedule when refresh throws", async () => {
+  it("invokes onError and tries again, less often each time, when refresh throws", async () => {
     const clock = makeClock();
     const boom = new Error("network");
     const refresh = jest.fn<Promise<Session | null>, []>().mockRejectedValue(boom);
     const onError = jest.fn();
+    const waits: number[] = [];
 
     const tm = new TokenManager({
       session: makeSession({ expiresAt: clock.now() + 3_600_000 }),
@@ -141,16 +142,23 @@ describe("TokenManager", () => {
       onError,
       leadTimeMs: 60_000,
       now: clock.now,
-      setTimeout: clock.setTimeout,
+      setTimeout: (fn, ms) => {
+        waits.push(ms);
+        return clock.setTimeout(fn, ms);
+      },
       clearTimeout: clock.clearTimeout,
     });
     tm.start();
 
-    clock.advance(3_540_000);
-    await Promise.resolve();
-    await Promise.resolve();
+    for (let i = 0; i < 9; i++) {
+      clock.advance(3_540_000);
+      await Promise.resolve();
+      await Promise.resolve();
+    }
     expect(onError).toHaveBeenCalledWith(boom);
-    expect(clock.hasTimers()).toBe(false);
+    expect(refresh).toHaveBeenCalledTimes(9);
+    expect(waits.slice(1, 5)).toEqual([5_000, 10_000, 20_000, 40_000]);
+    expect(waits[waits.length - 1]).toBe(300_000);
   });
 
   it("does not schedule before start() is called (prevents timer leaks)", () => {

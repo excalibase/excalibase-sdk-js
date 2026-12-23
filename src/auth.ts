@@ -60,6 +60,9 @@ import type {
   User,
 } from "./types";
 
+/** A token this close to its expiry is not worth sending. */
+const EXPIRY_MARGIN_MS = 10_000;
+
 export interface SignInAsGuestOptions {
   /** A Cloudflare Turnstile token, needed when the project requires one. */
   captchaToken?: string;
@@ -601,6 +604,21 @@ export class AuthClient {
    */
   refresh(): Promise<Session | null> {
     return this.inTokenLane(() => this.requestRefresh());
+  }
+
+  /** Refreshes the session only if its access token has expired or is about to, and stores the result. */
+  async renewExpiredSession(): Promise<void> {
+    const expiring = (): boolean => this.session !== null && this.session.expiresAt - Date.now() < EXPIRY_MARGIN_MS;
+    if (!expiring()) return;
+    await this.inTokenLane(async () => {
+      // Another refresh may have run while this one waited for the lane.
+      if (!expiring()) return;
+      const generation = this.sessionGeneration;
+      const next = await this.requestRefresh();
+      if (generation === this.sessionGeneration && next !== null) {
+        this.installSession(next, "TOKEN_REFRESHED", { persist: true });
+      }
+    });
   }
 
   /** Refreshes and stores the result, unless the session was replaced (sign-out, step-up) while it was asked for. */

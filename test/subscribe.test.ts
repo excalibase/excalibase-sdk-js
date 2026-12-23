@@ -216,16 +216,47 @@ describe("db.graphql.subscribe after a dropped socket", () => {
     jest.useRealTimers();
   });
 
-  function live() {
+  type Db = ReturnType<typeof client>;
+
+  function signIn(db: Db, userId: number, token: string, expiresInMs = 3_600_000): void {
+    (db.auth as unknown as { session: unknown }).session = {
+      accessToken: token,
+      refreshToken: `refresh-${token}`,
+      tokenType: "Bearer",
+      expiresAt: Date.now() + expiresInMs,
+      user: { id: userId, email: "a@example.test", fullName: "A" },
+    };
+  }
+
+  function signOut(db: Db): void {
+    (db.auth as unknown as { session: unknown }).session = null;
+  }
+
+  function tokenResponse(token: string, userId = 1): Response {
+    const body = {
+      accessToken: token,
+      refreshToken: `refresh-${token}`,
+      tokenType: "Bearer",
+      expiresIn: 3600,
+      user: { id: userId, email: "a@example.test", fullName: "A" },
+    };
+    return new Response(JSON.stringify(body), { status: 200 });
+  }
+
+  function live(setup: (db: Db) => void = () => undefined, extra: Record<string, unknown> = {}) {
+    const db = client(extra);
+    setup(db);
     const errors: Error[] = [];
+    const drops: number[] = [];
     let reconnects = 0;
-    const sub = client().graphql.subscribe(QUERY, {
+    const sub = db.graphql.subscribe(QUERY, {
       next: () => undefined,
       error: (e) => errors.push(e),
       reconnect: () => reconnects++,
+      disconnect: (close) => drops.push(close.code),
     });
     ack();
-    return { sub, errors, reconnects: () => reconnects };
+    return { db, sub, errors, drops, reconnects: () => reconnects };
   }
 
   function ack(): FakeSocket {
@@ -235,76 +266,249 @@ describe("db.graphql.subscribe after a dropped socket", () => {
     return socket;
   }
 
-  it.each([1001, 1006, 1011, 1012, 1013])("connects and subscribes again after %i, then says so", (code) => {
-    const { errors, reconnects } = live();
+  const wait = (ms: number) => jest.advanceTimersByTimeAsync(ms);
+  const tokenSent = (socket: FakeSocket) =>
+    (socket.sent[0].payload as { Authorization?: string }).Authorization;
+
+  it.each([1001, 1006, 1011, 1012, 1013])("connects and subscribes again after %i, then says so", async (code) => {
+    const { errors, drops, reconnects } = live();
 
     FakeSocket.last!.drop(code);
+    expect(drops).toEqual([code]);
     expect(FakeSocket.opened).toBe(1);
-    jest.advanceTimersByTime(1000);
+    await wait(1000);
     expect(FakeSocket.opened).toBe(2);
-    expect(reconnects()).toBe(0);
     const second = ack();
 
-    expect(second.sent[1]).toMatchObject({ type: "subscribe" });
+    expect(second.sent.slice(1).map((m) => m.type)).toEqual(["subscribe", "ping"]);
+    expect(reconnects()).toBe(0);
+    second.receive({ type: "pong" });
     expect(reconnects()).toBe(1);
     expect(errors).toHaveLength(0);
   });
 
-  it("waits a random time, doubling with each failure up to 30 seconds", () => {
-    live();
-    const waits = [500, 1000, 2000, 4000, 8000, 15000, 15000];
+  it("keeps trying for as long as it is subscribed, never waiting more than 30 seconds", async () => {
+    const { errors, drops } = live();
+    const waits = [500, 1000, 2000, 4000, 8000, ...Array(20).fill(15000)];
 
-    for (const [attempt, wait] of waits.entries()) {
-      FakeSocket.last!.drop(1012);
-      jest.advanceTimersByTime(wait - 1);
+    for (const [attempt, ms] of waits.entries()) {
+      FakeSocket.last!.drop(1006);
+      await wait(ms - 1);
       expect(FakeSocket.opened).toBe(attempt + 1);
-      jest.advanceTimersByTime(1);
+      await wait(1);
       expect(FakeSocket.opened).toBe(attempt + 2);
     }
+    expect(errors).toHaveLength(0);
+    expect(drops).toEqual([1006]);
   });
 
-  it("starts the waits again from the shortest once a connection is accepted", () => {
+  it("does not start the waits again for a connection that is accepted and drops at once", async () => {
+    live();
+    for (const ms of [500, 1000, 2000]) {
+      FakeSocket.last!.drop(1012);
+      await wait(ms);
+      ack();
+    }
+
+    FakeSocket.last!.drop(1012);
+    await wait(3999);
+
+    expect(FakeSocket.opened).toBe(4);
+  });
+
+  it("starts the waits again once a connection has lasted", async () => {
     live();
     FakeSocket.last!.drop(1012);
-    jest.advanceTimersByTime(500);
-    ack().drop(1012);
+    await wait(500);
+    ack().receive({ type: "pong" });
+    await wait(10_000);
 
-    jest.advanceTimersByTime(500);
+    FakeSocket.last!.drop(1012);
+    await wait(500);
 
     expect(FakeSocket.opened).toBe(3);
   });
 
-  it("reports the error after ten attempts in a row fail", () => {
-    const { errors } = live();
-
-    for (let i = 0; i < 10; i++) {
+  it("connects at once when the machine comes back online", async () => {
+    const listeners = new Set<() => void>();
+    const target = globalThis as unknown as Record<string, unknown>;
+    target.addEventListener = (_: string, fn: () => void) => listeners.add(fn);
+    target.removeEventListener = (_: string, fn: () => void) => listeners.delete(fn);
+    try {
+      const { sub } = live();
       FakeSocket.last!.drop(1006);
-      jest.advanceTimersByTime(30_000);
-    }
-    expect(errors).toHaveLength(0);
-    FakeSocket.last!.drop(1006);
 
-    expect(errors[0].message).toMatch(/1006/);
-    expect(FakeSocket.opened).toBe(11);
+      listeners.forEach((fn) => fn());
+      await wait(0);
+
+      expect(FakeSocket.opened).toBe(2);
+      sub.unsubscribe();
+      expect(listeners.size).toBe(0);
+    } finally {
+      delete target.addEventListener;
+      delete target.removeEventListener;
+    }
   });
 
-  it.each([1000, 1008, 4401, 4429, 4503])("does not connect again after %i", (code) => {
+  it.each([1000, 1008, 4401, 4429, 4503])("does not connect again after %i", async (code) => {
     const { errors } = live();
 
     FakeSocket.last!.drop(code);
-    jest.advanceTimersByTime(60_000);
+    await wait(60_000);
 
     expect(FakeSocket.opened).toBe(1);
     expect(errors).toHaveLength(1);
   });
 
-  it("unsubscribe while waiting opens nothing more", () => {
+  it.each([
+    ["signs out", signOut],
+    ["is replaced by another", (db: Db) => signIn(db, 2, "other")],
+  ])("ends, and connects no more, when the user %s during the wait", async (_, change) => {
+    const { db, errors } = live((c) => signIn(c, 1, "first"));
+    FakeSocket.last!.drop(1012);
+
+    change(db);
+    await wait(60_000);
+
+    expect(FakeSocket.opened).toBe(1);
+    expect(errors[0].message).toMatch(/user changed/);
+  });
+
+  it("sends nothing as another user who signed in while the socket was connecting", async () => {
+    const { db, errors } = live((c) => signIn(c, 1, "first"));
+    FakeSocket.last!.drop(1012);
+    await wait(1000);
+
+    signIn(db, 2, "other");
+    FakeSocket.last!.open();
+
+    expect(FakeSocket.last!.sent).toHaveLength(0);
+    expect(errors).toHaveLength(1);
+  });
+
+  it("goes on with a refreshed token of the same user", async () => {
+    const { db, errors } = live((c) => signIn(c, 1, "first"));
+    FakeSocket.last!.drop(1012);
+
+    signIn(db, 1, "second");
+    await wait(1000);
+
+    expect(tokenSent(ack())).toBe("Bearer second");
+    expect(errors).toHaveLength(0);
+  });
+
+  it("refreshes an expired session before connecting again, as after a sleep", async () => {
+    const fetch = jest.fn(async () => tokenResponse("fresh"));
+    const { db, errors } = live((c) => signIn(c, 1, "first"), { fetch });
+    signIn(db, 1, "stale", -1000);
+
+    FakeSocket.last!.drop(1006);
+    await wait(1000);
+
+    expect(tokenSent(ack())).toBe("Bearer fresh");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(errors).toHaveLength(0);
+  });
+
+  it("goes on trying when that refresh cannot reach the server", async () => {
+    const fetch = jest.fn(async (): Promise<Response> => {
+      throw new TypeError("offline");
+    });
+    const { db, errors } = live((c) => signIn(c, 1, "first"), { fetch });
+    signIn(db, 1, "stale", -1000);
+    FakeSocket.last!.drop(1006);
+    await wait(1000);
+
+    ack().receive({ type: "connection_error", payload: { message: "Invalid or expired token" } });
+    await wait(0);
+    fetch.mockImplementation(async () => tokenResponse("fresh"));
+    await wait(60_000);
+
+    expect(errors).toHaveLength(1);
+  });
+
+  it.each([
+    ["connection_error", (s: FakeSocket) => {
+      s.receive({ type: "connection_error", payload: { message: "Invalid or expired token: expired" } });
+      s.drop(1008);
+    }],
+    ["close 4401", (s: FakeSocket) => s.drop(4401, "token_expired")],
+  ])("after a %s reconnects when the session holds a newer token of the same user", async (_, expire) => {
+    const { db, errors } = live((c) => signIn(c, 1, "first"));
+
+    signIn(db, 1, "second");
+    expire(FakeSocket.last!);
+    await wait(1000);
+
+    expect(tokenSent(ack())).toBe("Bearer second");
+    expect(errors).toHaveLength(0);
+  });
+
+  it("after a close 4401 with no newer token ends with an error", async () => {
+    const { errors } = live((c) => signIn(c, 1, "first"));
+
+    FakeSocket.last!.drop(4401, "token_expired");
+    await wait(60_000);
+
+    expect(FakeSocket.opened).toBe(1);
+    expect(errors[0].message).toMatch(/token_expired/);
+  });
+
+  it.each(["permissions_unavailable", "project_unavailable", "Too many subscriptions for this project"])(
+    "tries again when the resubscribe is refused for now: %s",
+    async (refusal) => {
+      const { errors } = live();
+      FakeSocket.last!.drop(1012);
+      await wait(1000);
+      const second = ack();
+
+      second.receive({ type: "error", id: "1", payload: { message: refusal } });
+      second.drop(1013, refusal);
+      await wait(1000);
+
+      expect(FakeSocket.opened).toBe(3);
+      expect(errors).toHaveLength(0);
+    },
+  );
+
+  it("ends when the resubscribe is refused for good", async () => {
+    const { errors, reconnects } = live();
+    FakeSocket.last!.drop(1012);
+    await wait(1000);
+
+    ack().receive({ type: "error", id: "1", payload: { message: "Unknown subscription: orders" } });
+    await wait(60_000);
+
+    expect(FakeSocket.opened).toBe(2);
+    expect(errors[0].message).toMatch(/Unknown subscription/);
+    expect(reconnects()).toBe(0);
+  });
+
+  it("unsubscribe while waiting opens nothing more", async () => {
     const { sub } = live();
     FakeSocket.last!.drop(1012);
 
     sub.unsubscribe();
-    jest.advanceTimersByTime(60_000);
+    await wait(60_000);
 
     expect(FakeSocket.opened).toBe(1);
+  });
+
+  it("unsubscribe while the new socket is connecting stays quiet", async () => {
+    const { sub, errors, reconnects } = live();
+    FakeSocket.last!.drop(1012);
+    await wait(1000);
+    const connecting = FakeSocket.last!;
+
+    sub.unsubscribe();
+    connecting.open();
+    connecting.drop(1006);
+    await wait(60_000);
+
+    expect(connecting.sent).toHaveLength(0);
+    expect(connecting.closedWith).toBe(1000);
+    expect(FakeSocket.opened).toBe(2);
+    expect(errors).toHaveLength(0);
+    expect(reconnects()).toBe(0);
   });
 });
