@@ -8,6 +8,7 @@ import { memoryStorageAdapter } from "../src/storage";
 
 class FakeSocket {
   static last: FakeSocket | null = null;
+  static opened = 0;
   readonly sent: Array<Record<string, unknown>> = [];
   readyState = 0;
   closedWith: number | null = null;
@@ -21,6 +22,7 @@ class FakeSocket {
     readonly protocol?: string | string[],
   ) {
     FakeSocket.last = this;
+    FakeSocket.opened++;
   }
 
   send(data: string): void {
@@ -198,5 +200,111 @@ describe("db.graphql.subscribe", () => {
     } finally {
       if (saved !== undefined) (globalThis as { WebSocket?: unknown }).WebSocket = saved;
     }
+  });
+});
+
+describe("db.graphql.subscribe after a dropped socket", () => {
+  beforeEach(() => {
+    jest.useFakeTimers();
+    jest.spyOn(Math, "random").mockReturnValue(0.5);
+    FakeSocket.last = null;
+    FakeSocket.opened = 0;
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    jest.useRealTimers();
+  });
+
+  function live() {
+    const errors: Error[] = [];
+    let reconnects = 0;
+    const sub = client().graphql.subscribe(QUERY, {
+      next: () => undefined,
+      error: (e) => errors.push(e),
+      reconnect: () => reconnects++,
+    });
+    ack();
+    return { sub, errors, reconnects: () => reconnects };
+  }
+
+  function ack(): FakeSocket {
+    const socket = FakeSocket.last!;
+    socket.open();
+    socket.receive({ type: "connection_ack" });
+    return socket;
+  }
+
+  it.each([1001, 1006, 1011, 1012, 1013])("connects and subscribes again after %i, then says so", (code) => {
+    const { errors, reconnects } = live();
+
+    FakeSocket.last!.drop(code);
+    expect(FakeSocket.opened).toBe(1);
+    jest.advanceTimersByTime(1000);
+    expect(FakeSocket.opened).toBe(2);
+    expect(reconnects()).toBe(0);
+    const second = ack();
+
+    expect(second.sent[1]).toMatchObject({ type: "subscribe" });
+    expect(reconnects()).toBe(1);
+    expect(errors).toHaveLength(0);
+  });
+
+  it("waits a random time, doubling with each failure up to 30 seconds", () => {
+    live();
+    const waits = [500, 1000, 2000, 4000, 8000, 15000, 15000];
+
+    for (const [attempt, wait] of waits.entries()) {
+      FakeSocket.last!.drop(1012);
+      jest.advanceTimersByTime(wait - 1);
+      expect(FakeSocket.opened).toBe(attempt + 1);
+      jest.advanceTimersByTime(1);
+      expect(FakeSocket.opened).toBe(attempt + 2);
+    }
+  });
+
+  it("starts the waits again from the shortest once a connection is accepted", () => {
+    live();
+    FakeSocket.last!.drop(1012);
+    jest.advanceTimersByTime(500);
+    ack().drop(1012);
+
+    jest.advanceTimersByTime(500);
+
+    expect(FakeSocket.opened).toBe(3);
+  });
+
+  it("reports the error after ten attempts in a row fail", () => {
+    const { errors } = live();
+
+    for (let i = 0; i < 10; i++) {
+      FakeSocket.last!.drop(1006);
+      jest.advanceTimersByTime(30_000);
+    }
+    expect(errors).toHaveLength(0);
+    FakeSocket.last!.drop(1006);
+
+    expect(errors[0].message).toMatch(/1006/);
+    expect(FakeSocket.opened).toBe(11);
+  });
+
+  it.each([1000, 1008, 4401, 4429, 4503])("does not connect again after %i", (code) => {
+    const { errors } = live();
+
+    FakeSocket.last!.drop(code);
+    jest.advanceTimersByTime(60_000);
+
+    expect(FakeSocket.opened).toBe(1);
+    expect(errors).toHaveLength(1);
+  });
+
+  it("unsubscribe while waiting opens nothing more", () => {
+    const { sub } = live();
+    FakeSocket.last!.drop(1012);
+
+    sub.unsubscribe();
+    jest.advanceTimersByTime(60_000);
+
+    expect(FakeSocket.opened).toBe(1);
   });
 });

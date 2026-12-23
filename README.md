@@ -152,6 +152,20 @@ const sub = db.graphql.subscribe<{ publicOrdersChanges: { operation: string; dat
 sub.unsubscribe();
 ```
 
+A subscription that was accepted connects again by itself when the socket drops
+for a passing reason, such as the server restarting (close 1012) or a network
+fault. It waits a random time that grows with each failure, and gives up through
+`error` after ten failures in a row. **Changes made while disconnected are not
+sent again**: pass `reconnect` and read the data once there.
+
+```ts
+db.graphql.subscribe(query, { next: apply, reconnect: reload, error: stop });
+```
+
+Each engine copy serves at most 128 live connections per project and 25 per
+client address (with the default limits on two CPUs); one over is closed with
+1013. Each subscription uses one connection.
+
 Browsers and Node 22+ have a global `WebSocket`. On older Node pass one:
 `createClient({ ..., WebSocket })` with `import WebSocket from "ws"`.
 

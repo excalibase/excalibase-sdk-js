@@ -3,6 +3,11 @@
  * authenticate in `connection_init` (a browser cannot set headers on a
  * WebSocket), wait for the ack, subscribe, deliver each `next`, and complete
  * on `unsubscribe()`. Each subscription has its own socket.
+ *
+ * A subscription that was accepted connects again when its socket drops for a
+ * passing reason (the server restarting or full, the network). The wait is
+ * random and grows with each failure, so that the clients of a restarted server
+ * do not all return at once. Changes made while disconnected are not sent again.
  */
 import { ConfigError, NetworkError } from "./errors";
 import type { Subscription } from "./types";
@@ -10,8 +15,13 @@ import type { Subscription } from "./types";
 export interface SubscriptionHandlers<T> {
   /** Each event's `data`. */
   next: (data: T) => void;
-  /** The server refused the connection or the subscription, or the socket dropped. */
+  /** The server refused the connection or the subscription, or the socket dropped for good. */
   error?: (error: Error) => void;
+  /**
+   * The subscription is back after a dropped socket. Changes made in between
+   * were not delivered: read the data once again here.
+   */
+  reconnect?: () => void;
   /** The server ended the subscription. */
   complete?: () => void;
 }
@@ -42,6 +52,11 @@ const PROTOCOL = "graphql-transport-ws";
 const SUBSCRIPTION_ID = "1";
 const OPEN = 1;
 const NORMAL_CLOSE = 1000;
+/** Going away, abnormal closure, server error, service restart, try again later. */
+const PASSING_CLOSES: ReadonlySet<number> = new Set([1001, 1006, 1011, 1012, 1013]);
+const MAX_ATTEMPTS = 10;
+const FIRST_WAIT_MS = 1_000;
+const LONGEST_WAIT_MS = 30_000;
 
 interface Message {
   type?: string;
@@ -60,12 +75,16 @@ export function resolveWebSocket(explicit: unknown): WebSocketConstructor {
 }
 
 export function subscribe<T>(request: SubscribeRequest, handlers: SubscriptionHandlers<T>): Subscription {
-  const socket = new request.WebSocket(request.url, PROTOCOL);
+  let socket: WebSocketLike;
   let finished = false;
+  let accepted = false;
+  let attempts = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
 
   const finish = (code = NORMAL_CLOSE): void => {
     if (finished) return;
     finished = true;
+    clearTimeout(timer);
     socket.close(code);
   };
   const fail = (error: Error): void => {
@@ -75,16 +94,18 @@ export function subscribe<T>(request: SubscribeRequest, handlers: SubscriptionHa
   };
   const send = (message: Message): void => socket.send(JSON.stringify(message));
 
-  socket.onopen = () => {
-    if (finished) return;
-    send({ type: "connection_init", payload: request.connectionPayload() });
+  const acknowledged = (): void => {
+    send({ type: "subscribe", id: SUBSCRIPTION_ID, payload: subscribePayload(request) });
+    attempts = 0;
+    if (accepted) handlers.reconnect?.();
+    accepted = true;
   };
-  socket.onmessage = (event) => {
-    if (finished) return;
-    const message = parse(event.data);
+
+  const receive = (data: unknown): void => {
+    const message = parse(data);
     switch (message?.type) {
       case "connection_ack":
-        send({ type: "subscribe", id: SUBSCRIPTION_ID, payload: subscribePayload(request) });
+        acknowledged();
         break;
       case "ping":
         send({ type: "pong" });
@@ -108,11 +129,33 @@ export function subscribe<T>(request: SubscribeRequest, handlers: SubscriptionHa
         break;
     }
   };
-  socket.onerror = () => undefined; // onclose follows with the code
-  socket.onclose = (event) => {
+
+  const closed = (event: { code: number; reason: string }): void => {
+    if (finished) return;
+    if (accepted && PASSING_CLOSES.has(event.code) && attempts < MAX_ATTEMPTS) {
+      const longest = Math.min(LONGEST_WAIT_MS, FIRST_WAIT_MS * 2 ** attempts);
+      attempts += 1;
+      timer = setTimeout(open, Math.random() * longest);
+      return;
+    }
     const reason = event.reason ? `: ${event.reason}` : "";
     fail(new NetworkError(`realtime connection closed (${event.code}${reason})`));
   };
+
+  function open(): void {
+    const current = new request.WebSocket(request.url, PROTOCOL);
+    socket = current;
+    current.onopen = () => {
+      if (!finished) send({ type: "connection_init", payload: request.connectionPayload() });
+    };
+    current.onmessage = (event) => {
+      if (!finished) receive(event.data);
+    };
+    current.onerror = () => undefined; // onclose follows with the code
+    current.onclose = closed;
+  }
+
+  open();
 
   return {
     unsubscribe: () => {
