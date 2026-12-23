@@ -511,4 +511,32 @@ describe("db.graphql.subscribe after a dropped socket", () => {
     expect(errors).toHaveLength(0);
     expect(reconnects()).toBe(0);
   });
+
+  it("treats an error with no close after it as a dropped socket, as Node's own WebSocket reports a refused one", async () => {
+    const { errors, reconnects } = live();
+    FakeSocket.last!.drop(1012);
+    await wait(1000);
+
+    FakeSocket.last!.onerror?.(new Error("connect ECONNREFUSED"));
+    await wait(1000 + 1000);
+
+    expect(FakeSocket.opened).toBe(3);
+    ack().receive({ type: "pong" });
+    expect(reconnects()).toBe(1);
+    expect(errors).toHaveLength(0);
+  });
+
+  it("gives up on a socket the server does not answer on, and tries another", async () => {
+    const { errors } = live();
+    FakeSocket.last!.drop(1012);
+    await wait(1000);
+    const silent = FakeSocket.last!;
+
+    await wait(20_000 + 2000);
+
+    expect(silent.closedWith).toBe(1000);
+    expect(FakeSocket.opened).toBe(3);
+    expect(errors).toHaveLength(0);
+  });
+
 });

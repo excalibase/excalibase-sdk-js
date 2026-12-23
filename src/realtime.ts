@@ -68,6 +68,10 @@ const FIRST_WAIT_MS = 1_000;
 const LONGEST_WAIT_MS = 30_000;
 /** A connection has to last this long before the waits start again from the shortest. */
 const STABLE_AFTER_MS = 10_000;
+/** A socket the server has not accepted by then will not be. */
+const ACCEPT_WITHIN_MS = 20_000;
+/** How long a close may follow an error before the socket is taken to be gone without one. */
+const CLOSE_AFTER_ERROR_MS = 1_000;
 const TOKEN_EXPIRED_CLOSE = 4401;
 /** Refusals of a subscription that pass by themselves. */
 const PASSING_REFUSALS = /^(permissions_unavailable|project_unavailable|project_paused|Too many subscriptions)/;
@@ -114,6 +118,7 @@ class LiveSubscription<T> {
   private attempts = 0;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private stableTimer: ReturnType<typeof setTimeout> | undefined;
+  private acceptTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly online = (): void => {
     if (this.retryTimer === undefined) return;
     clearTimeout(this.retryTimer);
@@ -144,7 +149,14 @@ class LiveSubscription<T> {
     socket.onmessage = (event) => {
       if (current()) this.receive(event.data);
     };
-    socket.onerror = () => undefined; // onclose follows with the code
+    const gone = (): void => {
+      if (current()) this.closed({ code: 1006, reason: "" });
+    };
+    this.acceptTimer = setTimeout(gone, ACCEPT_WITHIN_MS);
+    // onclose follows with the code, except in Node's own WebSocket, which reports a refused connection only here.
+    socket.onerror = () => {
+      setTimeout(gone, CLOSE_AFTER_ERROR_MS);
+    };
     socket.onclose = (event) => {
       if (current()) this.closed(event);
     };
@@ -190,6 +202,7 @@ class LiveSubscription<T> {
   }
 
   private acknowledged(): void {
+    clearTimeout(this.acceptTimer);
     this.send({ type: "subscribe", id: SUBSCRIPTION_ID, payload: subscribePayload(this.request) });
     this.stableTimer = setTimeout(() => (this.attempts = 0), STABLE_AFTER_MS);
     if (this.owner === null) {
@@ -282,6 +295,7 @@ class LiveSubscription<T> {
     this.socket = null;
     this.resubscribing = false;
     clearTimeout(this.stableTimer);
+    clearTimeout(this.acceptTimer);
     socket?.close(code);
   }
 
