@@ -210,6 +210,31 @@ await db.storage.remove("avatars", `${me.id}/avatar.png`);
 A refusal throws `StorageError` with the HTTP status (403 when the bucket's
 rules do not allow it). Private URLs expire; a public bucket's do not.
 
+### Big files
+
+`uploadFile` takes any size. A blob of 64 MiB or less goes up on one signed
+link, as above. A bigger blob goes through the resumable route
+(`POST|HEAD|PATCH /storage/v1/{projectId}/buckets/{bucket}/tus`, the
+[tus](https://tus.io) 1.0.0 protocol) in 8 MiB parts, with the same sign-in or
+API key as every other storage call and the same bucket rule for the key. The
+call looks the same:
+
+```ts
+const file = await db.storage.uploadFile(video, { bucket: "videos", path: `${me.id}/trip.mp4` });
+```
+
+- If a part fails (a dropped connection, a busy server), the SDK asks the
+  server how many bytes it holds and sends on from there. A part that keeps
+  failing, three attempts in a row, throws `StorageError`.
+- A refusal (401, 403, 404, 413) is not retried; it throws `StorageError` with
+  the HTTP status.
+- The server records the file when the last part lands; there is no confirm
+  call. The returned `StoredFile` has no `etag`; use `db.storage.list` to read
+  it.
+- The upload is not saved between calls: if the page closes or `uploadFile`
+  throws, calling it again starts over.
+- Needs a platform that serves the `/tus` route; an older one answers 404.
+
 `db.storage.uploadViaFunctions(blob)` keeps the older flow, which calls your
 own `system.generateUploadUrl` and `system.completeUpload` functions.
 
